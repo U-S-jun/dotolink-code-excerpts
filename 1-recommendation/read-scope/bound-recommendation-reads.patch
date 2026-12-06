@@ -1,0 +1,448 @@
+commit e6f874bcc
+Date: 2026-11-22
+Subject: [Work] 추천 준비 단계의 공용 장소와 출처 권한 조회 개선 (#2620)
+
+
+diff --git a/backend/src/main/java/com/pinpop/placeenrichment/application/port/in/recommendation/SharedRecommendationUseCase.java b/backend/src/main/java/com/pinpop/placeenrichment/application/port/in/recommendation/SharedRecommendationUseCase.java
+index d6aa14632..ab7e690e0 100644
+--- a/backend/src/main/java/com/pinpop/placeenrichment/application/port/in/recommendation/SharedRecommendationUseCase.java
++++ b/backend/src/main/java/com/pinpop/placeenrichment/application/port/in/recommendation/SharedRecommendationUseCase.java
+@@ -9,7 +9,8 @@ public interface SharedRecommendationUseCase {
+     enum Preparation { TEXT_PUBLISHED, SAVED, MANUAL }
+     Update prepare(UUID publicId,Preparation purpose);
+     List<UUID> page(UUID after,int limit);
+-    Map<UUID,Proof> eligible();
++    /** Empty owner selects all public documents. A present owner selects documents linked to their active cards. */
++    Map<UUID,Proof> eligible(Optional<UUID> savedBy);
+     Set<UUID> accessible(Collection<Proof> frozen);
+     void cleanup();
+     Set<UUID> retainedSources();
+diff --git a/backend/src/main/java/com/pinpop/placeenrichment/application/port/out/persistence/SharedRecommendationStore.java b/backend/src/main/java/com/pinpop/placeenrichment/application/port/out/persistence/SharedRecommendationStore.java
+index b715aa24d..6ed5b40b3 100644
+--- a/backend/src/main/java/com/pinpop/placeenrichment/application/port/out/persistence/SharedRecommendationStore.java
++++ b/backend/src/main/java/com/pinpop/placeenrichment/application/port/out/persistence/SharedRecommendationStore.java
+@@ -9,6 +9,7 @@ public interface SharedRecommendationStore {
+                     Instant collectedAt,Map<UUID,SharedEnrichmentPolicy.Use> uses){}
+     record Authorization(SharedEnrichmentStore.Root root,long generation,SharedEnrichmentPolicy.Use use){}
+     Optional<Authorization> authorization(UUID sourceUse);
++    Map<UUID,Authorization> authorizations(UUID epoch, Set<UUID> sourceUses);
+     boolean ready();
+     UUID epoch();
+     Optional<Snapshot> current(UUID publicId,boolean lock);
+diff --git a/backend/src/main/java/com/pinpop/placeenrichment/application/port/out/persistence/SharedUsePolicyState.java b/backend/src/main/java/com/pinpop/placeenrichment/application/port/out/persistence/SharedUsePolicyState.java
+index c0bf97a28..0e848fb2a 100644
+--- a/backend/src/main/java/com/pinpop/placeenrichment/application/port/out/persistence/SharedUsePolicyState.java
++++ b/backend/src/main/java/com/pinpop/placeenrichment/application/port/out/persistence/SharedUsePolicyState.java
+@@ -8,6 +8,8 @@ public interface SharedUsePolicyState {
+     default Snapshot current(){return read();}
+     default boolean allowsInput(java.util.UUID epoch,java.util.UUID publicId,com.pinpop.placeidentity.application.port.in.ReadSharedPlaceInputUseCase.QueryRights pin,Instant now){return true;}
+     interface InputReadScope extends AutoCloseable { @Override void close(); }
++    /** One policy snapshot for the current guarded recommendation read transaction. */
++    default InputReadScope recommendationReadScope(){return ()->{};}
+     /** Read-only bounded prefetch. Exact per-pin checks remain authoritative inside the scope. */
+     default InputReadScope inputReadScope(java.util.UUID epoch,java.util.List<java.util.UUID> ids){return ()->{};}
+     void prepare(long expectedRevision,SharedUsePolicy target);
+diff --git a/backend/src/main/java/com/pinpop/placeenrichment/application/service/recommendation/SharedRecommendationService.java b/backend/src/main/java/com/pinpop/placeenrichment/application/service/recommendation/SharedRecommendationService.java
+index 9e8ebb0df..61a0b6de5 100644
+--- a/backend/src/main/java/com/pinpop/placeenrichment/application/service/recommendation/SharedRecommendationService.java
++++ b/backend/src/main/java/com/pinpop/placeenrichment/application/service/recommendation/SharedRecommendationService.java
+@@ -14,6 +14,7 @@ import static com.pinpop.placeenrichment.domain.persistence.SharedEnrichmentSour
+ /** One source-owned preparation path for text completion, saved cards and manual repair. */
+ public final class SharedRecommendationService implements SharedRecommendationUseCase {
+     private static final String KIND="shared-recommendation-v1";
++    private static final int DOCUMENT_PAGE_SIZE = 20;
+     private final SharedRecommendationStore source;
+     private final SharedEnrichmentStore shared;
+     private final SharedEnrichmentConfiguration config;
+@@ -22,9 +23,12 @@ public final class SharedRecommendationService implements SharedRecommendationUs
+     private final EmbedRecommendationPlacesUseCase embeddings;
+     private final Clock clock;
+     private final RecommendationRetentionUseCase retention;
++    private final SharedUsePolicyState policies;
+     public SharedRecommendationService(SharedRecommendationStore source,SharedEnrichmentStore shared,SharedEnrichmentConfiguration config,
+-            ReadSharedPlaceInputUseCase inputs,MaintainRecommendationPlacesUseCase places,EmbedRecommendationPlacesUseCase embeddings,RecommendationRetentionUseCase retention,Clock clock){
++            ReadSharedPlaceInputUseCase inputs,MaintainRecommendationPlacesUseCase places,EmbedRecommendationPlacesUseCase embeddings,
++            RecommendationRetentionUseCase retention,SharedUsePolicyState policies,Clock clock){
+         this.source=source;this.shared=shared;this.config=config;this.inputs=inputs;this.places=places;this.embeddings=embeddings;this.clock=clock;this.retention=retention;
++        this.policies=policies;
+     }
+     public boolean enabled(){return config.queryEnabled();}
+     public Lease beginRead(){var lease=shared.beginRead();return lease::close;}
+@@ -80,15 +84,69 @@ public final class SharedRecommendationService implements SharedRecommendationUs
+         places.linkPublic(UUID.fromString(current.input().permissions().getFirst().shared().get("epoch")),publicId,update.placeId());
+         return new Update(update.placeId(),update.inputHash(),update.document(),purpose==Preparation.MANUAL&&update.needsEmbedding(),false);
+     }
+-    public Map<UUID,Proof> eligible(){
+-        if(!enabled())return Map.of();
+-        if(!source.ready()||config.readPolicyMismatch())throw new RecommendationUseCase.Unavailable();
+-        var result=new LinkedHashMap<UUID,Proof>();
+-        for(var row:documents())if(accessible(proof(row)))result.put(row.placeId(),proof(row));return Map.copyOf(result);
++    public Map<UUID,Proof> eligible(Optional<UUID> savedBy) {
++        if (!enabled()) return Map.of();
++        try (var scope = policies.recommendationReadScope()) {
++            if (!source.ready() || config.readPolicyMismatch()) throw new RecommendationUseCase.Unavailable();
++            var result = new HashMap<UUID,Proof>();
++            UUID after = null;
++            while (true) {
++                var page = savedBy.isPresent() ? retention.savedPage(savedBy.orElseThrow(), after, DOCUMENT_PAGE_SIZE)
++                        : retention.page(after, DOCUMENT_PAGE_SIZE);
++                var proofs = page.stream().filter(SharedRecommendationService::sharedDocument)
++                        .map(SharedRecommendationService::proof).toList();
++                eligibleBatch(proofs).forEach(proof -> result.put(proof.placeId(), proof));
++                if (page.size() < DOCUMENT_PAGE_SIZE) return Map.copyOf(result);
++                after = page.getLast().placeId();
++            }
++        }
+     }
+-    public Set<UUID> accessible(Collection<Proof> frozen){
+-        if(!enabled()||!source.ready()||config.readPolicyMismatch())return Set.of();
+-        var result=new HashSet<UUID>();for(var row:frozen)if(accessible(row))result.add(row.placeId());return Set.copyOf(result);
++    public Set<UUID> accessible(Collection<Proof> frozen) {
++        if (!enabled()) return Set.of();
++        try (var scope = policies.recommendationReadScope()) {
++            if (!source.ready() || config.readPolicyMismatch()) return Set.of();
++            var result = new HashSet<UUID>();
++            var proofs = List.copyOf(frozen);
++            for (int start = 0; start < proofs.size(); start += DOCUMENT_PAGE_SIZE) {
++                eligibleBatch(proofs.subList(start, Math.min(start + DOCUMENT_PAGE_SIZE, proofs.size())))
++                        .forEach(proof -> result.add(proof.placeId()));
++            }
++            return Set.copyOf(result);
++        }
++    }
++    private List<Proof> eligibleBatch(List<Proof> proofs) {
++        var candidates = proofs.stream().filter(proof -> !proof.contributors().isEmpty()
++                && before(clock.instant(), proof.permittedUntil())).toList();
++        if (candidates.isEmpty()) return List.of();
++
++        var sourceUses = new HashSet<UUID>();
++        for (var proof : candidates) {
++            for (var pin : proof.contributors()) sourceUses.add(sourceUseId(pin));
++        }
++        var epoch = source.epoch();
++        var authorizations = source.authorizations(epoch, sourceUses);
++        var rootInputs = authorizations.values().stream().map(SharedRecommendationStore.Authorization::root)
++                .filter(root -> root.suppressedAt() == null && root.input() != null)
++                .map(SharedEnrichmentStore.Root::input).distinct().toList();
++        var publicIds = rootInputs.stream().map(ReadSharedPlaceInputUseCase.Input::publicPlaceId).toList();
++        try (var scope = policies.inputReadScope(epoch, publicIds)) {
++            var validInputs = inputs.currentBatch(epoch, rootInputs);
++            var profiles = config.profiles();
++            var allowed = new ArrayList<Proof>();
++            for (var proof : candidates) {
++                Instant now = clock.instant();
++                if (!before(now, proof.permittedUntil())) continue;
++                boolean valid = proof.contributors().stream().allMatch(pin -> {
++                    var authorization = authorizations.get(sourceUseId(pin));
++                    return authorization != null && authorization.root().suppressedAt() == null
++                            && authorization.root().input() != null
++                            && Boolean.TRUE.equals(validInputs.get(authorization.root().input().publicPlaceId()))
++                            && contributorAllowed(proof, pin, authorization, profiles, now);
++                });
++                if (valid) allowed.add(proof);
++            }
++            return allowed;
++        }
+     }
+     public Set<UUID> retainedSources(){return source.ready()?retention.retainedSources():Set.of();}
+     public void cleanup(){
+@@ -98,22 +156,38 @@ public final class SharedRecommendationService implements SharedRecommendationUs
+     }
+     private List<MaintainRecommendationPlacesUseCase.Current> documents(){
+         var all=new ArrayList<MaintainRecommendationPlacesUseCase.Current>();UUID after=null;
+-        while(true){var page=retention.page(after,20);for(var row:page)if(row.input().permissions().stream().allMatch(p->p.shared()!=null))all.add(row);
++        while(true){var page=retention.page(after,20);for(var row:page)if(sharedDocument(row))all.add(row);
+             if(page.size()<20)break;after=page.getLast().placeId();}return all;
+     }
+     private boolean accessible(Proof input){
+         if(input.contributors().isEmpty())return false;
+         Instant now=clock.instant();if(!before(now,input.permittedUntil()))return false;
+         for(var pin:input.contributors()){
+-            var metadata=pin.metadata();var authorization=source.authorization(UUID.fromString(metadata.get("sourceUse"))).orElse(null);
+-            if(authorization==null||!rootAllowed(authorization.root()))return false;var root=authorization.root();var use=authorization.use();
+-            if(!KIND.equals(metadata.get("kind"))||!root.incarnation().toString().equals(metadata.get("incarnation"))
+-                ||!root.epoch().toString().equals(metadata.get("epoch"))||!root.id().toString().equals(metadata.get("root"))
+-                ||!input.snapshotId().toString().equals(metadata.get("snapshot"))||!Long.toString(authorization.generation()).equals(metadata.get("generation"))||!before(now,pin.validUntil()))return false;
+-            if(!use.profile().source().name().equals(pin.source())||!use.displayable(config.profiles(),now))return false;
+-            if(pin.description()&&!allowed(use,"description")||!pin.keywords().isEmpty()&&!allowed(use,"keywords"))return false;
++            var authorization=source.authorization(sourceUseId(pin)).orElse(null);
++            if(authorization==null||!rootAllowed(authorization.root())
++                    ||!contributorAllowed(input,pin,authorization,config.profiles(),now))return false;
+         }return true;
+     }
++    private static boolean sharedDocument(MaintainRecommendationPlacesUseCase.Current row) {
++        return row.input().permissions().stream().allMatch(permission -> permission.shared() != null);
++    }
++    private static UUID sourceUseId(Contributor pin) {
++        return UUID.fromString(pin.metadata().get("sourceUse"));
++    }
++    private static boolean contributorAllowed(Proof proof, Contributor pin, SharedRecommendationStore.Authorization authorization,
++                                              List<SharedEnrichmentSourceProfile> profiles, Instant now) {
++        var metadata = pin.metadata();
++        var root = authorization.root();
++        var use = authorization.use();
++        if (!KIND.equals(metadata.get("kind")) || !root.incarnation().toString().equals(metadata.get("incarnation"))
++                || !root.epoch().toString().equals(metadata.get("epoch")) || !root.id().toString().equals(metadata.get("root"))
++                || !proof.snapshotId().toString().equals(metadata.get("snapshot"))
++                || !Long.toString(authorization.generation()).equals(metadata.get("generation"))
++                || !before(now, pin.validUntil()) || !use.profile().source().name().equals(pin.source())
++                || !use.displayable(profiles, now)) return false;
++        return (!pin.description() || allowed(use, "description", profiles, now))
++                && (pin.keywords().isEmpty() || allowed(use, "keywords", profiles, now));
++    }
+     private static Proof proof(MaintainRecommendationPlacesUseCase.Current row){
+         var input=row.input();return new Proof(row.placeId(),input.resultId(),input.permittedUntil(),input.permissions().stream()
+             .map(p->new Contributor(p.source(),p.validUntil(),p.fields()!=null&&p.fields().description(),p.fields()==null?List.of():p.fields().keywords(),p.shared())).toList());
+@@ -131,8 +205,11 @@ public final class SharedRecommendationService implements SharedRecommendationUs
+         return !sources.isEmpty()&&sources.stream().allMatch(kind->{var entry=use(kind,snapshot);return entry!=null&&allowed(entry.getValue(),field);});
+     }
+     private boolean allowed(SharedEnrichmentPolicy.Use use,String field){
+-        Instant now=clock.instant();return use.profile().permitsRecommendation(field,now)&&use.displayable(config.profiles(),now)
+-            &&config.profiles().stream().anyMatch(p->p.source()==use.profile().source()&&p.permitsRecommendation(field,now));
++        return allowed(use, field, config.profiles(), clock.instant());
++    }
++    private static boolean allowed(SharedEnrichmentPolicy.Use use, String field, List<SharedEnrichmentSourceProfile> profiles, Instant now) {
++        return use.profile().permitsRecommendation(field, now) && use.displayable(profiles, now)
++                && profiles.stream().anyMatch(p -> p.source() == use.profile().source() && p.permitsRecommendation(field, now));
+     }
+     private static Map.Entry<UUID,SharedEnrichmentPolicy.Use> use(Source kind,SharedRecommendationStore.Snapshot snapshot){
+         return snapshot.uses().entrySet().stream().filter(e->!e.getValue().image()&&e.getValue().profile().source()==kind).findFirst().orElse(null);
+diff --git a/backend/src/main/java/com/pinpop/placeenrichment/bootstrap/neutral/NeutralEnrichmentPersistenceConfiguration.java b/backend/src/main/java/com/pinpop/placeenrichment/bootstrap/neutral/NeutralEnrichmentPersistenceConfiguration.java
+index 63dd1c7e4..37d0a073d 100644
+--- a/backend/src/main/java/com/pinpop/placeenrichment/bootstrap/neutral/NeutralEnrichmentPersistenceConfiguration.java
++++ b/backend/src/main/java/com/pinpop/placeenrichment/bootstrap/neutral/NeutralEnrichmentPersistenceConfiguration.java
+@@ -89,8 +89,9 @@ public final class NeutralEnrichmentPersistenceConfiguration {
+                 com.pinpop.placeidentity.application.port.in.ReadSharedPlaceInputUseCase inputs,
+                 org.springframework.beans.factory.ObjectProvider<com.pinpop.recommendation.application.port.in.MaintainRecommendationPlacesUseCase> places,
+                 org.springframework.beans.factory.ObjectProvider<com.pinpop.recommendation.application.port.in.EmbedRecommendationPlacesUseCase> embeddings,
+-                com.pinpop.recommendation.application.port.in.RecommendationRetentionUseCase retention){
+-            return new com.pinpop.placeenrichment.application.service.recommendation.SharedRecommendationService(new JdbcSharedRecommendationStore(jdbc,store),store,config,inputs,places.getIfAvailable(),embeddings.getIfAvailable(),retention,java.time.Clock.systemUTC());
++                com.pinpop.recommendation.application.port.in.RecommendationRetentionUseCase retention,
++                com.pinpop.placeenrichment.application.port.out.persistence.SharedUsePolicyState policies){
++            return new com.pinpop.placeenrichment.application.service.recommendation.SharedRecommendationService(new JdbcSharedRecommendationStore(jdbc,store),store,config,inputs,places.getIfAvailable(),embeddings.getIfAvailable(),retention,policies,java.time.Clock.systemUTC());
+         }
+         @Bean @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(prefix="pinpop.recommendation",name="enabled",havingValue="true")
+         com.pinpop.recommendation.application.port.in.RecommendationDecorator sharedRecommendationDecorator(
+diff --git a/backend/src/main/java/com/pinpop/placeenrichment/bootstrap/neutral/SharedRecommendationApiAdapter.java b/backend/src/main/java/com/pinpop/placeenrichment/bootstrap/neutral/SharedRecommendationApiAdapter.java
+index d82f360d8..d3c4ce234 100644
+--- a/backend/src/main/java/com/pinpop/placeenrichment/bootstrap/neutral/SharedRecommendationApiAdapter.java
++++ b/backend/src/main/java/com/pinpop/placeenrichment/bootstrap/neutral/SharedRecommendationApiAdapter.java
+@@ -22,7 +22,8 @@ public final class SharedRecommendationApiAdapter implements RecommendationUseCa
+         Start start;
+         try(var lease=source.beginRead()){
+             start=tx.read(()->{
+-                var proof=source.eligible();var ids=new HashSet<UUID>();proof.values().forEach(p->ids.add(p.snapshotId()));
++                var savedBy = request.scope() == Scope.MY_PLACES ? Optional.of(request.owner()) : Optional.<UUID>empty();
++                var proof=source.eligible(savedBy);var ids=new HashSet<UUID>();proof.values().forEach(p->ids.add(p.snapshotId()));
+                 return new Start(proof,preparation.prepare(request,new RecommendationSourcePermissions(legacy.permissions(),ids,proof.keySet())));
+             });
+         }catch(RecommendationUseCase.Unavailable unavailable){throw unavailable;}
+diff --git a/backend/src/main/java/com/pinpop/placeenrichment/infrastructure/persistence/JdbcSharedRecommendationStore.java b/backend/src/main/java/com/pinpop/placeenrichment/infrastructure/persistence/JdbcSharedRecommendationStore.java
+index f8390c7ba..40e84b2fd 100644
+--- a/backend/src/main/java/com/pinpop/placeenrichment/infrastructure/persistence/JdbcSharedRecommendationStore.java
++++ b/backend/src/main/java/com/pinpop/placeenrichment/infrastructure/persistence/JdbcSharedRecommendationStore.java
+@@ -2,6 +2,8 @@ package com.pinpop.placeenrichment.infrastructure.persistence;
+ 
+ import com.pinpop.placeenrichment.application.port.out.persistence.*;
+ import com.pinpop.placeenrichment.domain.persistence.*;
++import java.sql.ResultSet;
++import java.sql.SQLException;
+ import java.time.*;
+ import java.util.*;
+ import org.springframework.jdbc.core.simple.JdbcClient;
+@@ -39,11 +41,43 @@ public final class JdbcSharedRecommendationStore implements SharedRecommendation
+                 UUID currentEpoch=epoch();if(!currentEpoch.equals(r.getObject(2,UUID.class)))return null;
+                 var root=shared.root(currentEpoch,r.getObject(3,UUID.class),false).orElse(null);
+                 if(root==null||!root.id().equals(r.getObject(1,UUID.class))||!root.incarnation().equals(r.getObject(4,UUID.class)))return null;
+-                var use=new SharedEnrichmentPolicy.Use(json.readProfiles("["+r.getString(6)+"]").getFirst(),Set.copyOf(Arrays.asList((String[])r.getArray(7).getArray())),
+-                    "IMAGE".equals(r.getString(8)),r.getObject(9,OffsetDateTime.class).toInstant(),r.getObject(10,OffsetDateTime.class)==null?null:r.getObject(10,OffsetDateTime.class).toInstant(),r.getObject(11)!=null,SharedJointExecution.joint(r.getString(12)));
+-                return new Authorization(root,r.getLong(5),use);
++                return new Authorization(root,r.getLong(5),sourceUse(r));
+             }).optional();
+     }
++    private record SourceUseRow(UUID id, UUID rootId, UUID publicPlaceId, UUID incarnation, long generation,
++                                SharedEnrichmentPolicy.Use use) { }
++
++    @Override
++    public Map<UUID,Authorization> authorizations(UUID epoch, Set<UUID> sourceUses) {
++        if (sourceUses.isEmpty()) return Map.of();
++        var rows = jdbc.sql("""
++                select j.root_id,r.service_data_epoch,j.public_place_id,j.incarnation_id,j.generation,
++                  u.source_profile::text,u.fields,u.purpose,u.used_at,u.display_until,u.revoked_at,j.execution_profile,u.id
++                from pinpop.shared_place_enrichment_source_uses u
++                join pinpop.shared_place_enrichment_jobs j on j.id=u.job_id
++                join pinpop.shared_place_enrichment_roots r on r.id=j.root_id
++                where r.service_data_epoch=:epoch and u.id in (:ids)
++                """).param("epoch", epoch).param("ids", sourceUses)
++                .query((r,n) -> new SourceUseRow(r.getObject(13,UUID.class), r.getObject(1,UUID.class),
++                        r.getObject(3,UUID.class), r.getObject(4,UUID.class), r.getLong(5), sourceUse(r))).list();
++        var roots = shared.roots(epoch, rows.stream().map(SourceUseRow::publicPlaceId).distinct().toList());
++        var result = new HashMap<UUID,Authorization>();
++        for (var row : rows) {
++            var root = roots.get(row.publicPlaceId());
++            if (root != null && root.id().equals(row.rootId()) && root.incarnation().equals(row.incarnation())) {
++                result.put(row.id(), new Authorization(root, row.generation(), row.use()));
++            }
++        }
++        return result;
++    }
++    private SharedEnrichmentPolicy.Use sourceUse(ResultSet row) throws SQLException {
++        var displayUntil = row.getObject(10, OffsetDateTime.class);
++        return new SharedEnrichmentPolicy.Use(json.readProfiles("[" + row.getString(6) + "]").getFirst(),
++                Set.copyOf(Arrays.asList((String[]) row.getArray(7).getArray())),
++                "IMAGE".equals(row.getString(8)), row.getObject(9, OffsetDateTime.class).toInstant(),
++                displayUntil == null ? null : displayUntil.toInstant(), row.getObject(11) != null,
++                SharedJointExecution.joint(row.getString(12)));
++    }
+     public Optional<Snapshot> current(UUID publicId,boolean lock){
+         var root=shared.root(epoch(),publicId,lock);
+         return root.isEmpty()||root.get().snapshot()==null?Optional.empty():snapshot(root.get().snapshot());
+diff --git a/backend/src/main/java/com/pinpop/placeenrichment/infrastructure/persistence/JdbcSharedUsePolicyState.java b/backend/src/main/java/com/pinpop/placeenrichment/infrastructure/persistence/JdbcSharedUsePolicyState.java
+index b56ce0eff..9ce60537b 100644
+--- a/backend/src/main/java/com/pinpop/placeenrichment/infrastructure/persistence/JdbcSharedUsePolicyState.java
++++ b/backend/src/main/java/com/pinpop/placeenrichment/infrastructure/persistence/JdbcSharedUsePolicyState.java
+@@ -4,6 +4,8 @@ import com.pinpop.placeenrichment.domain.persistence.*;
+ import com.pinpop.placeenrichment.domain.persistence.SharedEnrichmentSourceProfile.*;
+ import java.time.*;
+ import org.springframework.jdbc.core.simple.JdbcClient;
++import org.springframework.jdbc.support.JdbcTransactionManager;
++import org.springframework.transaction.support.TransactionSynchronizationManager;
+ /** CAS-pinned apply. Restrictive pending content fences commit before settlement/activation. */
+ public final class JdbcSharedUsePolicyState implements SharedUsePolicyState {
+     private static final Object WORKER_SNAPSHOT = new Object();
+@@ -15,6 +17,9 @@ public final class JdbcSharedUsePolicyState implements SharedUsePolicyState {
+     public interface SnapshotScope extends AutoCloseable { @Override void close(); }
+     /** Bound to the actual connection: a suspended transaction never lends its policy snapshot. */
+     public static SnapshotScope workerSnapshotScope(javax.sql.DataSource source) {
++        return snapshotScope(source);
++    }
++    private static SnapshotScope snapshotScope(javax.sql.DataSource source) {
+         if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+             throw new IllegalStateException("policy snapshot requires transaction");
+         var previous=(ReadScope)org.springframework.transaction.support.TransactionSynchronizationManager.getResource(WORKER_SNAPSHOT);
+@@ -29,6 +34,21 @@ public final class JdbcSharedUsePolicyState implements SharedUsePolicyState {
+     private final JdbcClient jdbc;private final org.springframework.transaction.PlatformTransactionManager manager;private final SharedEnrichmentJsonCodec json=new SharedEnrichmentJsonCodec();
+     public JdbcSharedUsePolicyState(JdbcClient jdbc){this(jdbc,null);}
+     public JdbcSharedUsePolicyState(JdbcClient jdbc,org.springframework.transaction.PlatformTransactionManager manager){this.jdbc=jdbc;this.manager=manager;}
++    @Override
++    public InputReadScope recommendationReadScope() {
++        if (!(manager instanceof JdbcTransactionManager jdbcManager)
++                || !TransactionSynchronizationManager.isActualTransactionActive()
++                || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
++            throw new IllegalStateException("recommendation policy snapshot requires a read-only transaction");
++        }
++        var dataSource = jdbcManager.getDataSource();
++        var connection = TransactionSynchronizationManager.getResource(dataSource);
++        if (connection == null || connection != TransactionSynchronizationManager.getResource(JdbcSharedEnrichmentStore.POLICY_READ_GUARD)) {
++            throw new IllegalStateException("recommendation policy snapshot requires a guarded connection");
++        }
++        var scope = snapshotScope(dataSource);
++        return scope::close;
++    }
+     private record StoredInput(String digest,Instant usedAt,Instant useUntil,Instant retentionUntil) {
+         boolean allows(com.pinpop.placeidentity.application.port.in.ReadSharedPlaceInputUseCase.QueryRights pin,Instant now){
+             return pin!=null&&java.util.Objects.equals(digest,pin.policyDigest())&&java.util.Objects.equals(usedAt,pin.usedAt())
+diff --git a/backend/src/main/java/com/pinpop/recommendation/application/port/in/RecommendationRetentionUseCase.java b/backend/src/main/java/com/pinpop/recommendation/application/port/in/RecommendationRetentionUseCase.java
+index 3889906c3..a057795c2 100644
+--- a/backend/src/main/java/com/pinpop/recommendation/application/port/in/RecommendationRetentionUseCase.java
++++ b/backend/src/main/java/com/pinpop/recommendation/application/port/in/RecommendationRetentionUseCase.java
+@@ -3,6 +3,7 @@ import java.util.*;
+ /** Retention remains available while recommendation admission and providers are disabled. */
+ public interface RecommendationRetentionUseCase {
+     List<MaintainRecommendationPlacesUseCase.Current> page(UUID after,int limit);
++    List<MaintainRecommendationPlacesUseCase.Current> savedPage(UUID owner, UUID after, int limit);
+     Set<UUID> retainedSources();
+     boolean remove(UUID publicId,MaintainRecommendationPlacesUseCase.ExpectedCurrent expected);
+ }
+diff --git a/backend/src/main/java/com/pinpop/recommendation/application/port/out/RecommendationStore.java b/backend/src/main/java/com/pinpop/recommendation/application/port/out/RecommendationStore.java
+index 4a67ea83c..b2831fd7f 100644
+--- a/backend/src/main/java/com/pinpop/recommendation/application/port/out/RecommendationStore.java
++++ b/backend/src/main/java/com/pinpop/recommendation/application/port/out/RecommendationStore.java
+@@ -17,6 +17,7 @@ public interface RecommendationStore {
+     boolean link(UUID ownerId, UUID cardId, UUID placeId, UUID manualDraftId);
+     boolean storeVector(UUID placeId, String hash, Vector768 vector, Instant now);
+     List<Stored> publicRepairs(UUID afterPlaceId, int limit, Instant now);
++    List<Stored> savedPublicDocuments(UUID owner, UUID afterPlaceId, int limit);
+     List<Frozen> ready(UUID owner, boolean myPlaces, String region, String category, Instant now,
+             List<RecommendationDocument.SourcePermission> currentPermissions);
+     default List<Frozen> ready(UUID owner,boolean my,String region,String category,Instant now,List<RecommendationDocument.SourcePermission> permissions,java.util.Set<UUID> shared){return ready(owner,my,region,category,now,permissions);}
+diff --git a/backend/src/main/java/com/pinpop/recommendation/application/service/RecommendationPlacesService.java b/backend/src/main/java/com/pinpop/recommendation/application/service/RecommendationPlacesService.java
+index bec4f3fc4..4bb8614a0 100644
+--- a/backend/src/main/java/com/pinpop/recommendation/application/service/RecommendationPlacesService.java
++++ b/backend/src/main/java/com/pinpop/recommendation/application/service/RecommendationPlacesService.java
+@@ -45,6 +45,9 @@ public final class RecommendationPlacesService implements MaintainRecommendation
+         if(limit<1||limit>20)throw new IllegalArgumentException("Recommendation batch limit must be 1..20");
+         return store.publicRepairs(after,limit,clock.instant()).stream().map(this::view).toList();
+     }
++    public List<Current> savedPublicDocuments(UUID owner, UUID after, int limit) {
++        return store.savedPublicDocuments(owner, after, limit).stream().map(this::view).toList();
++    }
+     private static RecommendationDocument.Selection selection(ExpectedCurrent expected) {
+         return expected==null?null:new RecommendationDocument.Selection(expected.observedAt(),expected.observationId(),expected.inputHash());
+     }
+diff --git a/backend/src/main/java/com/pinpop/recommendation/bootstrap/RecommendationRetentionConfiguration.java b/backend/src/main/java/com/pinpop/recommendation/bootstrap/RecommendationRetentionConfiguration.java
+index ca0d2b54f..2c6f674d9 100644
+--- a/backend/src/main/java/com/pinpop/recommendation/bootstrap/RecommendationRetentionConfiguration.java
++++ b/backend/src/main/java/com/pinpop/recommendation/bootstrap/RecommendationRetentionConfiguration.java
+@@ -16,6 +16,9 @@ public abstract class RecommendationRetentionConfiguration {
+         var store=new JdbcRecommendationStore(jdbc);var places=new RecommendationPlacesService(store,Clock.systemUTC());
+         return new RecommendationRetentionUseCase(){
+             public List<MaintainRecommendationPlacesUseCase.Current> page(UUID after,int limit){return places.publicRepairs(after,limit);}
++            public List<MaintainRecommendationPlacesUseCase.Current> savedPage(UUID owner, UUID after, int limit) {
++                return places.savedPublicDocuments(owner, after, limit);
++            }
+             public Set<UUID> retainedSources(){return store.retainedSources();}
+             public boolean remove(UUID publicId,MaintainRecommendationPlacesUseCase.ExpectedCurrent expected){return places.remove(publicId,expected);}
+         };
+diff --git a/backend/src/main/java/com/pinpop/recommendation/infrastructure/persistence/JdbcRecommendationStore.java b/backend/src/main/java/com/pinpop/recommendation/infrastructure/persistence/JdbcRecommendationStore.java
+index 3377861a3..eb43cc680 100644
+--- a/backend/src/main/java/com/pinpop/recommendation/infrastructure/persistence/JdbcRecommendationStore.java
++++ b/backend/src/main/java/com/pinpop/recommendation/infrastructure/persistence/JdbcRecommendationStore.java
+@@ -147,6 +147,23 @@ public final class JdbcRecommendationStore implements RecommendationStore {
+             order by place_id limit :limit
+             """).param("after",after,Types.OTHER).param("now",time(now)).param("limit",limit).query(this::stored).list();
+     }
++    @Override
++    public List<Stored> savedPublicDocuments(UUID owner, UUID after, int limit) {
++        if (limit < 1 || limit > 20) throw new IllegalArgumentException("Recommendation batch limit");
++        return jdbc.sql("""
++                select p.* from pinpop.recommendation_places p
++                join (
++                    select distinct l.place_id
++                    from pinpop.recommendation_card_links l
++                    join pinpop.user_place_cards c on c.id = l.card_id and c.user_id = l.user_id
++                    where l.user_id = :owner and c.storage_state = 'ACTIVE'
++                      and (cast(:after as uuid) is null or l.place_id > :after)
++                ) saved on saved.place_id = p.place_id
++                where p.origin = 'NAVER' and p.owner_user_id is null and p.source_card_id is null
++                order by p.place_id limit :limit
++                """).param("owner", owner).param("after", after, Types.OTHER).param("limit", limit)
++                .query(this::stored).list();
++    }
+     @Override public List<Frozen> ready(UUID owner,boolean my,String region,String category,Instant now,
+             List<RecommendationDocument.SourcePermission> currentPermissions) {
+         return ready(owner,my,region,category,now,currentPermissions,Set.of());
+diff --git a/backend/src/main/java/com/pinpop/savedplacecard/bootstrap/recommendation/DayRecommendationSourceAdapter.java b/backend/src/main/java/com/pinpop/savedplacecard/bootstrap/recommendation/DayRecommendationSourceAdapter.java
+index 691c4e338..5cb2808ec 100644
+--- a/backend/src/main/java/com/pinpop/savedplacecard/bootstrap/recommendation/DayRecommendationSourceAdapter.java
++++ b/backend/src/main/java/com/pinpop/savedplacecard/bootstrap/recommendation/DayRecommendationSourceAdapter.java
+@@ -18,7 +18,8 @@ public final class DayRecommendationSourceAdapter implements DayRecommendationUs
+         try(var lease=readLease()){
+             start=tx.execute(status->{
+                 var snapshot=places.freeze(request.owner(),request.external(),request.deadlineNanos());
+-                var proof=shared==null||!shared.enabled()?Map.<UUID,SharedRecommendationUseCase.Proof>of():shared.eligible();
++                var savedBy = request.external() ? Optional.<UUID>empty() : Optional.of(request.owner());
++                var proof=shared==null||!shared.enabled()?Map.<UUID,SharedRecommendationUseCase.Proof>of():shared.eligible(savedBy);
+                 var snapshots=new HashSet<UUID>();proof.values().forEach(p->snapshots.add(p.snapshotId()));
+                 var basic=snapshot.places().stream().map(p->new PrepareDayRecommendationUseCase.Basic(p.cardId(),p.publicPlaceId(),p.name(),p.address(),p.category(),p.providerCategoryRaw(),
+                     p.coordinate()==null?null:new Coordinate(p.coordinate().lat(),p.coordinate().lng(),p.coordinate().kind()))).toList();
+@@ -31,7 +32,8 @@ public final class DayRecommendationSourceAdapter implements DayRecommendationUs
+                 var keys=result.items().stream().filter(i->!"NAVER".equals(i.source())||i.cardId()!=null).map(i->i.cardId()==null?"public:"+i.publicPlaceId():"card:"+i.cardId()).toList();
+                 var access=places.accessible(request.owner(),start.places(),keys,request.deadlineNanos());
+                 if(!access.epochMatches())return Set.<String>of();var readable=access.places();
+-                var used=completed.vectorPlaces().values().stream().filter(start.proofs()::containsKey).map(start.proofs()::get).toList();
++                var used = result.items().stream().map(item -> completed.vectorPlaces().get(item.candidateId()))
++                        .filter(Objects::nonNull).distinct().map(start.proofs()::get).filter(Objects::nonNull).toList();
+                 var permitted=used.isEmpty()?Set.<UUID>of():shared.accessible(used);var ids=new HashSet<String>();
+                 for(var item:result.items()){
+                     var document=completed.vectorPlaces().get(item.candidateId());

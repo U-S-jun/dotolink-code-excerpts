@@ -1,0 +1,149 @@
+commit 2e27be663
+Date: 2026-11-13
+Subject: [W1] 하루 일정 저장 API·시간표·V54 DB 연결 (#2370)
+
+
+diff --git a/backend/src/main/java/com/pinpop/savedplacecourse/application/service/SavedPlaceCourseService.java b/backend/src/main/java/com/pinpop/savedplacecourse/application/service/SavedPlaceCourseService.java
+index 5bf5dd3a0..59625a8de 100644
+--- a/backend/src/main/java/com/pinpop/savedplacecourse/application/service/SavedPlaceCourseService.java
++++ b/backend/src/main/java/com/pinpop/savedplacecourse/application/service/SavedPlaceCourseService.java
+@@ -23,6 +23,7 @@ import com.pinpop.savedplacecourse.application.port.out.CourseIdGenerator;
+ import com.pinpop.savedplacecourse.application.port.out.CourseStore;
+ import com.pinpop.savedplacecourse.application.port.out.CourseTransactions;
+ import com.pinpop.savedplacecourse.domain.CourseDigests;
++import com.pinpop.savedplacecourse.domain.DayTimetable;
+ import com.pinpop.savedplacecourse.domain.CourseRecords;
+ import com.pinpop.savedplacecourse.domain.CourseRecords.Action;
+ import com.pinpop.savedplacecourse.domain.CourseRecords.Course;
+@@ -53,6 +54,20 @@ public final class SavedPlaceCourseService implements SavedPlaceCourseUseCase {
+                 input.name(), input.cardIds(), input.plannedForDate(), input.startTime(),input.dataEpoch(),input.placeContract());
+         return neutral(terminal(() -> transactions.write(() -> mutateInside(command))),input.dataEpoch(),input.placeContract());
+     }
++    @Override public CourseResult mutateDay(CourseCommands.DayMutation input) {
++        DayTimetable timetable;
++        try {
++            timetable = new DayTimetable(input.timetable().stops().stream()
++                    .map(stop -> new DayTimetable.Stop(stop.cardId(),stop.arrivalTime(),
++                            stop.stayMinutes(),stop.travelMinutesToNext())).toList());
++        } catch (IllegalArgumentException | NullPointerException invalid) {
++            return new CourseResult.Rejected(Reason.REQUEST_INVALID);
++        }
++        Mutation command = new Mutation(input.ownerId(), Action.valueOf(input.action().name()), input.key(),
++                input.scheduleId(), input.expectedRevision(), null, input.name(), timetable.cardIds(),
++                input.plannedForDate(), timetable.startTime(), input.dataEpoch(), input.placeContract(), timetable);
++        return neutral(terminal(() -> transactions.write(() -> mutateInside(command))), input.dataEpoch(), input.placeContract());
++    }
+     private CourseResult mutateInside(Mutation command) {
+         UUID owner = command.ownerId();
+         require(command.dataEpoch()==null?store.ownerActive(owner,true):store.lockNeutralOwner(owner),Reason.OWNER_UNAVAILABLE);
+@@ -74,6 +89,7 @@ public final class SavedPlaceCourseService implements SavedPlaceCourseUseCase {
+             case DELETE_COURSE -> deleteCourse(command);
+             case CREATE_SCHEDULE -> createSchedule(command, now);
+             case UPDATE_SCHEDULE, DELETE_SCHEDULE -> changeSchedule(command, now);
++            case CREATE_DAY_ITINERARY, UPDATE_DAY_ITINERARY -> saveDay(command, now);
+         };
+         store.record(request, owner, receipt, now);
+         return receipt(receipt);
+@@ -95,6 +111,7 @@ public final class SavedPlaceCourseService implements SavedPlaceCourseUseCase {
+     }
+     private Receipt updateCourse(Mutation command, Instant now) {
+         Course course = lockedCourse(command.ownerId(), command.targetId());
++        require(!course.dayItinerary(), Reason.DAY_ITINERARY_CONFLICT);
+         revision(course.revision(), command.expectedRevision());
+         long next = increment(course.revision());
+         List<UUID> union = new ArrayList<>(new LinkedHashSet<>(course.cards()));
+@@ -107,6 +124,7 @@ public final class SavedPlaceCourseService implements SavedPlaceCourseUseCase {
+     }
+     private Receipt deleteCourse(Mutation command) {
+         Course course = lockedCourse(command.ownerId(), command.targetId());
++        require(!course.dayItinerary(), Reason.DAY_ITINERARY_CONFLICT);
+         revision(course.revision(), command.expectedRevision());
+         require(course.linkedCount() == command.expectedCount(), Reason.LINKED_COUNT_CONFLICT);
+         store.deleteCourse(command.ownerId(), course.id());
+@@ -114,6 +132,7 @@ public final class SavedPlaceCourseService implements SavedPlaceCourseUseCase {
+     }
+     private Receipt createSchedule(Mutation command, Instant now) {
+         Course course = lockedCourse(command.ownerId(), command.targetId());
++        require(!course.dayItinerary(), Reason.DAY_ITINERARY_CONFLICT);
+         revision(course.revision(), command.expectedRevision());
+         require(course.linkedCount() < MAX, Reason.LIMIT_EXHAUSTED);
+         var cards = cards(command.ownerId(), course.cards(), true,command.dataEpoch(),command.placeContract());
+@@ -133,14 +152,42 @@ public final class SavedPlaceCourseService implements SavedPlaceCourseUseCase {
+         revision(schedule.revision(), command.expectedRevision());
+         if (command.action() == Action.DELETE_SCHEDULE) {
+             store.deleteSchedule(command.ownerId(), schedule.id());
++            if (course.dayItinerary()) store.deleteCourse(command.ownerId(), course.id());
+             return new Receipt(command.action(), course.id(), schedule.id(), null, null);
+         }
++        require(!course.dayItinerary(), Reason.DAY_ITINERARY_CONFLICT);
+         long next = increment(schedule.revision());
+         date(command, now);
+         store.updateSchedule(command.ownerId(), schedule.id(), command.date(), command.time(), next,
+                 later(now, schedule.updatedAt()));
+         return new Receipt(command.action(), course.id(), schedule.id(), next, null);
+     }
++    private Receipt saveDay(Mutation command, Instant now) {
++        require(!command.date().isBefore(now.atZone(SEOUL).toLocalDate()), Reason.REQUEST_INVALID);
++        if (command.action() == Action.CREATE_DAY_ITINERARY) {
++            var projected = cards(command.ownerId(),command.cards(),true,command.dataEpoch(),command.placeContract());
++            requireMembers(projected,command.cards(),List.of());
++            UUID course = id(), schedule = id();
++            store.createCourse(command.ownerId(),course,command.name(),command.cards(),now);
++            store.markDayCourse(command.ownerId(),course);
++            store.createSchedule(command.ownerId(),schedule,course,command.date(),command.time(),now);
++            store.saveTimetable(command.ownerId(),schedule,command.timetable());
++            return new Receipt(command.action(),course,schedule,1L,null);
++        }
++        UUID parent = store.scheduleParent(command.ownerId(),command.targetId()).orElseThrow(() -> abort(Reason.NOT_FOUND));
++        Course course = lockedCourse(command.ownerId(),parent);
++        Schedule schedule = store.schedule(command.ownerId(),command.targetId(),true).orElseThrow(() -> abort(Reason.NOT_FOUND));
++        require(course.dayItinerary() && schedule.timetable() != null,Reason.DAY_ITINERARY_CONFLICT);
++        revision(schedule.revision(),command.expectedRevision());
++        var union = new LinkedHashSet<>(course.cards()); union.addAll(command.cards());
++        var projected = cards(command.ownerId(),List.copyOf(union),true,command.dataEpoch(),command.placeContract());
++        requireMembers(projected,command.cards(),course.cards());
++        long next = increment(schedule.revision());
++        store.updateCourse(command.ownerId(),course.id(),command.name(),command.cards(),increment(course.revision()),later(now,course.updatedAt()));
++        store.updateSchedule(command.ownerId(),schedule.id(),command.date(),command.time(),next,later(now,schedule.updatedAt()));
++        store.saveTimetable(command.ownerId(),schedule.id(),command.timetable());
++        return new Receipt(command.action(),course.id(),schedule.id(),next,null);
++    }
+     private void date(Mutation command, Instant now) {
+         require(!command.date().isBefore(now.atZone(SEOUL).toLocalDate()), Reason.SCHEDULE_DATE_INVALID);
+     }
+@@ -164,10 +211,13 @@ public final class SavedPlaceCourseService implements SavedPlaceCourseUseCase {
+                 Course value = store.course(owner, query.resourceId(), false).orElseThrow(() -> abort(Reason.NOT_FOUND));
+                 yield new CourseResult.CourseFound(hydrate(owner, List.of(value),query.dataEpoch(),query.placeContract()).get(value.id()));
+             }
+-            case SCHEDULE -> {
++            case SCHEDULE, DAY_SCHEDULE -> {
+                 Schedule value = store.schedule(owner, query.resourceId(), false).orElseThrow(() -> abort(Reason.NOT_FOUND));
+                 var course = store.coursesByIds(owner, List.of(value.courseId()));
+-                yield new CourseResult.ScheduleFound(schedule(value, hydrate(owner, course,query.dataEpoch(),query.placeContract())));
++                var detail = schedule(value, hydrate(owner, course,query.dataEpoch(),query.placeContract()));
++                yield query.kind() == QueryKind.DAY_SCHEDULE
++                        ? new CourseResult.DayScheduleFound(course.getFirst().dayItinerary() ? "DAY_ITINERARY" : "REUSABLE",detail,timetable(value.timetable()))
++                        : new CourseResult.ScheduleFound(detail);
+             }
+             case COURSES -> coursePage(query);
+             case SCHEDULES -> schedulePage(query);
+@@ -256,7 +306,7 @@ public final class SavedPlaceCourseService implements SavedPlaceCourseUseCase {
+     private void authorizeCommand(Mutation command){var wanted=commandMembers(command);if(!wanted.isEmpty())cards(command.ownerId(),wanted,false,command.dataEpoch(),command.placeContract());}
+     private List<UUID> commandMembers(Mutation command){
+         var wanted=new LinkedHashSet<UUID>(command.cards());UUID course=command.targetId();
+-        if(course!=null&&(command.action()==Action.UPDATE_SCHEDULE||command.action()==Action.DELETE_SCHEDULE))course=store.scheduleParent(command.ownerId(),course).orElse(null);
++        if(course!=null&&(command.action()==Action.UPDATE_SCHEDULE||command.action()==Action.DELETE_SCHEDULE||command.action()==Action.UPDATE_DAY_ITINERARY))course=store.scheduleParent(command.ownerId(),course).orElse(null);
+         if(course!=null)store.course(command.ownerId(),course,false).ifPresent(value->wanted.addAll(value.cards()));
+         return List.copyOf(wanted);
+     }
+@@ -266,6 +316,10 @@ public final class SavedPlaceCourseService implements SavedPlaceCourseUseCase {
+         case PLACE_CONTRACT_REQUIRED->Reason.PLACE_CONTRACT_REQUIRED;case PLACE_DATA_EPOCH_EXPIRED->Reason.PLACE_DATA_EPOCH_EXPIRED;case PLACE_CAPABILITY_UNAVAILABLE->Reason.PLACE_CAPABILITY_UNAVAILABLE;
+     };}
+     private static CourseResult.NeutralPlace narrow(CoursePlaceProjectionUseCase.Neutral v,CourseResult.Thumbnail thumbnail){return new CourseResult.NeutralPlace(v.cardId(),v.placeId(),v.dataEpoch(),v.origin(),v.identityStatus(),v.rewardGroupId(),v.visitAvailability(),v.name(),v.roadAddress(),v.lotAddress(),v.providerCategoryRaw(),new CourseResult.ProviderCategory(v.category().name(),null,null),v.libraryCategory(),v.displayCategoryLabel(),v.categoryPolicyVersion(),v.location()==null?null:new CourseResult.Location(v.location().longitude(),v.location().latitude()),v.coordinateKind(),new CourseResult.MapAction(v.mapAction().provider(),v.mapAction().mode(),v.mapAction().url(),v.mapAction().provenance()),v.revision(),thumbnail,v.identityScheme());}
++    private static CourseCommands.Timetable timetable(DayTimetable value) {
++        return value == null ? null : new CourseCommands.Timetable(value.stops().stream().map(stop ->
++                new CourseCommands.TimedStop(stop.cardId(),stop.arrivalTime(),stop.stayMinutes(),stop.travelMinutesToNext())).toList());
++    }
+     private static CourseResult.Schedule schedule(Schedule row, Map<UUID, CourseResult.Course> courses) {
+         var course = courses.get(row.courseId());
+         require(course != null, Reason.INTERNAL_ERROR);

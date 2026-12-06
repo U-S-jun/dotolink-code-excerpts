@@ -1,0 +1,206 @@
+commit 56887636a
+Date: 2026-09-03
+Subject: [Work] Restore Kakao dispatcher single-carrier liveness (fresh evidence) (#494)
+
+
+diff --git a/backend/src/main/java/com/pinpop/placeresolution/application/service/KakaoLookupDispatcher.java b/backend/src/main/java/com/pinpop/placeresolution/application/service/KakaoLookupDispatcher.java
+index 6dd3591ee..c7e715635 100644
+--- a/backend/src/main/java/com/pinpop/placeresolution/application/service/KakaoLookupDispatcher.java
++++ b/backend/src/main/java/com/pinpop/placeresolution/application/service/KakaoLookupDispatcher.java
+@@ -44,7 +44,7 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 	private final ArrayBlockingQueue<CallIntent> intents =
+ 			new ArrayBlockingQueue<>(INTENT_CAPACITY, true);
+ 	private final ReentrantLock dequeueLock = new ReentrantLock(true);
+-	private final Object lifecycleMonitor = new Object();
++	private final ReentrantLock lifecycleLock = new ReentrantLock();
+ 	private final Object laneMonitor = new Object();
+ 	private final Map<AdmissionLease, RequestState> requestStates = new IdentityHashMap<>();
+ 	private final List<WorkerSlot> workers = new ArrayList<>(WORKER_COUNT);
+@@ -95,7 +95,8 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 		Objects.requireNonNull(cancellation, "cancellation");
+ 		CompletionHandoff handoff;
+ 		CallIntent intent;
+-		synchronized (this.lifecycleMonitor) {
++		this.lifecycleLock.lock();
++		try {
+ 			if (resultOrdinal < 1 || !admission.isActive() || this.closed.get()) {
+ 				throw new IllegalStateException("dispatcher cannot accept the lookup intent");
+ 			}
+@@ -116,13 +117,17 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 			}
+ 			this.taskObserver.intentQueued(admission, resultOrdinal);
+ 		}
++		finally {
++			this.lifecycleLock.unlock();
++		}
+ 		recordSnapshot(admission);
+ 		return new LookupHandle(intent);
+ 	}
+ 
+ 	public void completeRequest(AdmissionLease admission) {
+ 		Objects.requireNonNull(admission, "admission");
+-		synchronized (this.lifecycleMonitor) {
++		this.lifecycleLock.lock();
++		try {
+ 			synchronized (this.laneMonitor) {
+ 				RequestState state = this.requestStates.get(admission);
+ 				if (state == null) {
+@@ -136,6 +141,9 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 			}
+ 			recordSnapshot(admission);
+ 		}
++		finally {
++			this.lifecycleLock.unlock();
++		}
+ 	}
+ 
+ 	private void workerLoop(DispatcherWorkerLease workerLease) {
+@@ -200,7 +208,8 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 			}
+ 			stageLease = ((StageAdmissionResult.Granted) stageResult).lease();
+ 			this.taskObserver.permitGranted(handoff.admission, intent.resultOrdinal());
+-			synchronized (this.lifecycleMonitor) {
++			this.lifecycleLock.lock();
++			try {
+ 				if (shouldCancel(intent, handoff)) {
+ 					completeCancellation(stageLease, cancellationOutcome(intent, handoff));
+ 					stageLease.close();
+@@ -220,6 +229,9 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 				this.taskObserver.started();
+ 				recordSnapshot(handoff.admission);
+ 			}
++			finally {
++				this.lifecycleLock.unlock();
++			}
+ 			long remaining = intent.deadlineNanos() - this.nanoTime.getAsLong();
+ 			if (remaining <= 0 || shouldCancel(intent, handoff)) {
+ 				throw new CancellationException();
+@@ -237,7 +249,8 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 			else {
+ 				var acceptedLease = stageLease;
+ 				result = this.placeLookup.lookup(bounded, () -> {
+-				synchronized (this.lifecycleMonitor) {
++				this.lifecycleLock.lock();
++				try {
+ 					if (shouldCancel(acceptedIntent, acceptedHandoff)) {
+ 						throw new CancellationException();
+ 					}
+@@ -246,6 +259,9 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 								nextProviderCallOrdinal(acceptedHandoff.admission));
+ 					}
+ 				}
++				finally {
++					this.lifecycleLock.unlock();
++				}
+ 				if (dequeueHeld.compareAndSet(true, false)) {
+ 					this.dequeueLock.unlock();
+ 				}
+@@ -274,10 +290,14 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 			if (stageLease != null) {
+ 				handoff.worker = null;
+ 				stageLease.close();
+-				synchronized (this.lifecycleMonitor) {
++				this.lifecycleLock.lock();
++				try {
+ 					this.activeCalls.decrementAndGet();
+ 					releaseLane(handoff);
+ 				}
++				finally {
++					this.lifecycleLock.unlock();
++				}
+ 				try {
+ 					this.taskObserver.terminal();
+ 				}
+@@ -384,7 +404,8 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 	}
+ 
+ 	private void releaseLane(CompletionHandoff handoff) {
+-		synchronized (this.lifecycleMonitor) {
++		this.lifecycleLock.lock();
++		try {
+ 			if (!handoff.laneReleased.compareAndSet(false, true)) {
+ 				return;
+ 			}
+@@ -404,10 +425,14 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 				this.logicalLanes.decrementAndGet();
+ 			}
+ 		}
++		finally {
++			this.lifecycleLock.unlock();
++		}
+ 	}
+ 
+ 	private void markPending(AdmissionLease admission, int delta) {
+-		synchronized (this.lifecycleMonitor) {
++		this.lifecycleLock.lock();
++		try {
+ 			synchronized (this.laneMonitor) {
+ 				RequestState state = this.requestStates.get(admission);
+ 				if (state == null || state.pendingIntents + delta < 0) {
+@@ -416,6 +441,9 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 				state.pendingIntents += delta;
+ 			}
+ 		}
++		finally {
++			this.lifecycleLock.unlock();
++		}
+ 	}
+ 
+ 	private void markActiveExecution(AdmissionLease admission, int delta) {
+@@ -429,7 +457,8 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 	}
+ 
+ 	private void recordSnapshot(AdmissionLease admission) {
+-		synchronized (this.lifecycleMonitor) {
++		this.lifecycleLock.lock();
++		try {
+ 			int active = this.activeCalls.get();
+ 			this.concurrency.recordTaskSnapshot(
+ 					ProviderRoute.PLACE_RESOLUTION,
+@@ -452,11 +481,15 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 						admission, pending, lanes, executions);
+ 			}
+ 		}
++		finally {
++			this.lifecycleLock.unlock();
++		}
+ 	}
+ 
+ 	@Override
+ 	public void close() {
+-		synchronized (this.lifecycleMonitor) {
++		this.lifecycleLock.lock();
++		try {
+ 			if (!this.closed.compareAndSet(false, true)) {
+ 				return;
+ 			}
+@@ -471,6 +504,9 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 				recordSnapshot(queued.completion().admission);
+ 			}
+ 		}
++		finally {
++			this.lifecycleLock.unlock();
++		}
+ 		this.workers.forEach(slot -> slot.thread().interrupt());
+ 		long deadline = System.nanoTime() + CLOSE_BOUND.toNanos();
+ 		for (WorkerSlot slot : this.workers) {
+@@ -489,7 +525,8 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 		if (this.workers.stream().anyMatch(slot -> slot.thread().isAlive())) {
+ 			throw new IllegalStateException("Kakao dispatcher workers did not drain");
+ 		}
+-		synchronized (this.lifecycleMonitor) {
++		this.lifecycleLock.lock();
++		try {
+ 			synchronized (this.laneMonitor) {
+ 				this.requestStates.entrySet().removeIf(entry -> entry.getValue().drained());
+ 				if (!this.requestStates.isEmpty()) {
+@@ -497,6 +534,9 @@ public final class KakaoLookupDispatcher implements AutoCloseable {
+ 				}
+ 			}
+ 		}
++		finally {
++			this.lifecycleLock.unlock();
++		}
+ 		recordSnapshot(null);
+ 	}
+ 
