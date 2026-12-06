@@ -11,6 +11,17 @@ DotoLink(도토링크, 저장소 이름 PinPop)는 3인 팀이 만들어 운영�
 
 질문과 선호에 가까운 장소를 찾되, 소유권과 출처 권한은 유사도와 별개의 조건으로 먼저 거릅니다.
 
+### 추천 준비 단계의 조회 범위 제한
+
+운영에서 추천 요청이 약 3초 뒤 503으로 끝나던 문제의 수정입니다. 내 활성 카드 0개·공용 문서 1,400개 재현에서 추천 준비가 SQL을 14,083회 실행했습니다.
+
+| 파일 | 내용 |
+| --- | --- |
+| `1-recommendation/read-scope/bound-recommendation-reads.patch` | 2026-11-22 병합. 공용 문서 조회를 요청 범위(본인의 활성 카드, 외부 허용 여부)로 한정하고 출처 권한을 배치로 판정 |
+| `1-recommendation/read-scope/RecommendationReadScopeIntegrationTest.java` | 실제 PostgreSQL·pgvector 통합 테스트. 무관한 문서가 100개일 때와 1,400개일 때 SELECT 횟수가 같은지 비교 |
+
+### 후보 선정과 순위
+
 | 파일 | 볼 곳 |
 | --- | --- |
 | `1-recommendation/main/RecommendPlacesService.java` | 30~33행: 지금 유효한 출처 권한만 남겨 후보를 읽음 · 54행: 후보 순위 · 57~65행: 모델이 후보 안에서 선택, 실패하면 유사도 순위를 반환 · 67~74행: 반환 직전 접근 권한 재확인 |
@@ -18,13 +29,6 @@ DotoLink(도토링크, 저장소 이름 PinPop)는 3인 팀이 만들어 운영�
 | `1-recommendation/main/RecommendationPlacesService.java` | 설명 보강이 끝난 장소의 추천 문서 갱신 |
 | `1-recommendation/main/RecommendationDocument.java`, `Vector768.java` | 추천 문서와 입력 해시, 768차원 벡터 |
 | `1-recommendation/test/RecommendationServiceTest.java` | 추천 서비스 테스트 |
-
-### 추천 준비 단계의 조회 범위 제한
-
-| 파일 | 내용 |
-| --- | --- |
-| `1-recommendation/read-scope/bound-recommendation-reads.patch` | 2026-11-22 병합. 공용 문서 조회를 요청 범위(본인의 활성 카드, 외부 허용 여부)로 한정하고 출처 권한을 배치로 판정 |
-| `1-recommendation/read-scope/RecommendationReadScopeIntegrationTest.java` | 실제 PostgreSQL·pgvector 통합 테스트. 무관한 문서가 100개일 때와 1,400개일 때 SELECT 횟수가 같은지 비교 |
 
 ## 2. 자연어 하루 일정
 
@@ -48,7 +52,7 @@ DotoLink(도토링크, 저장소 이름 PinPop)는 3인 팀이 만들어 운영�
 
 | 파일 | 내용 |
 | --- | --- |
-| `4-virtual-thread-deadlock/KakaoLookupDispatcher.single-carrier.patch` | 2026-09-03 병합. 팀원이 만든 조회 디스패처에서 `synchronized` 임계구역을 `ReentrantLock`으로 전환. carrier 스레드가 1개일 때 조회가 끝나지 않던 문제의 수정 |
+| `4-virtual-thread-deadlock/KakaoLookupDispatcher.single-carrier.patch` | 2026-09-03 병합. 팀원이 만든 조회 디스패처에서 lifecycle monitor를 쓰던 `synchronized` 임계구역을 `ReentrantLock`으로 전환하고, carrier 스레드를 1개로 고정한 별도 JVM 테스트(`singleCarrierSubmitDispatchAndShutdownRemainLiveInForkedJvm`)를 추가 |
 
 ## 5. CloudFront 요청 함수의 경로 조회
 
